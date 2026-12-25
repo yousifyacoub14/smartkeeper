@@ -184,10 +184,14 @@ class MainActivity : Activity() {
                     }
                 }
                 if (readableRoots == 0) error("لا يوجد مجلد محدد يمكن قراءته")
-                val dupes = scanned.filter { it.size >= 0 }.groupBy { it.size }
+                val dupes = scanned.filter { it.size >= 0 && !it.hash.startsWith("UNREADABLE-") }.groupBy { it.size }
                     .filterValues { it.size > 1 }.values.flatMap { sameSize ->
                         sameSize.groupBy { it.hash }.values.filter { it.size > 1 }
                     }
+                val autoRedundant = dupes.flatMap { group ->
+                    val preferred = group.firstOrNull { db.isImportant(it) } ?: group.first()
+                    group.filterNot { it.uri == preferred.uri }
+                }
                 files = scanned
                 duplicateGroups = dupes
                 db.replaceScan(scanned)
@@ -197,9 +201,8 @@ class MainActivity : Activity() {
                     showFiles()
                     val autoEnabled = getSharedPreferences("sk", MODE_PRIVATE).getBoolean("auto_mode", true)
                     if (autoEnabled && dupes.isNotEmpty()) {
-                        val redundant = dupes.flatMap { it.drop(1) }
-                        status.text = "الوضع التلقائي: نقل ${redundant.size} نسخة مطابقة إلى الخزينة؛ النسخة الأصلية لا تُحذف نهائياً."
-                        quarantine(redundant)
+                        status.text = "الوضع التلقائي: نقل ${autoRedundant.size} نسخة مطابقة إلى الخزينة؛ النسخة الأصلية لا تُحذف نهائياً."
+                        quarantine(autoRedundant)
                     }
                 }
             } catch (e: Exception) {
@@ -275,7 +278,8 @@ class MainActivity : Activity() {
             }
             addButton("استبعاد النسخ الزائدة إلى الخزينة") {
                 confirm("سيتم الاحتفاظ بأول نسخة في المجموعة ونقل النسخ الأخرى إلى خزينة التطبيق. لا يتم الحذف النهائي. تابع؟") {
-                    quarantine(group.drop(1))
+                    val preferred = group.firstOrNull { db.isImportant(it) } ?: group.first()
+                quarantine(group.filterNot { it.uri == preferred.uri })
                 }
             }
         }
@@ -357,6 +361,7 @@ class MainActivity : Activity() {
         entries.forEach { item ->
             addText("${item.name}\n${formatSize(item.size)} • سبب الإيداع: نسخة مطابقة ببصمة SHA-256\nالمسار الأصلي: ${item.originalUri}")
             addButton("استرجاع إلى المكان الأصلي") { restore(item.id) }
+            addButton("اعتبار الملف مهماً واسترجاعه") { restore(item.id, markImportant = true) }
             addButton("حذف نهائي بموافقتك") {
                 confirm("هذا حذف نهائي لا يمكن التراجع عنه. هل تؤكد حذف ${item.name}؟") {
                     val f = File(item.vaultPath)
@@ -367,9 +372,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun restore(id: Long) {
+    private fun restore(id: Long, markImportant: Boolean = false) {
         val item = db.vaultGet(id) ?: return
-        val targetUri = Uri.parse(item.originalUri)
         executor.execute {
             var message = "تعذر الاسترجاع."
             try {
@@ -390,6 +394,7 @@ class MainActivity : Activity() {
                 if (created.length() != item.size || sha256(created.uri) != item.hash) {
                     created.delete(); error("فشل التحقق من الملف المسترجع.")
                 }
+                if (markImportant) db.markImportant(item)
                 File(item.vaultPath).delete()
                 db.vaultDelete(id)
                 db.log("RESTORE", "استرجاع ${item.name}")
@@ -521,7 +526,7 @@ class MainActivity : Activity() {
 }
 
 /** Lightweight persistent local store using SQLite; no third-party cloud/database. */
-class LocalStore(activity: Activity) : android.database.sqlite.SQLiteOpenHelper(activity, "smartkeeper.db", null, 2) {
+class LocalStore(activity: Activity) : android.database.sqlite.SQLiteOpenHelper(activity, "smartkeeper.db", null, 3) {
     private val appContext: android.content.Context = activity.applicationContext
     override fun onCreate(db: android.database.sqlite.SQLiteDatabase) {
         db.execSQL("""CREATE TABLE vault (
@@ -530,6 +535,7 @@ class LocalStore(activity: Activity) : android.database.sqlite.SQLiteOpenHelper(
         db.execSQL("CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, detail TEXT, created INTEGER)")
         db.execSQL("CREATE TABLE scan (uri TEXT PRIMARY KEY, name TEXT, size INTEGER, category TEXT, hash TEXT, modified INTEGER)")
         db.execSQL("CREATE TABLE moves (id INTEGER PRIMARY KEY AUTOINCREMENT, original_uri TEXT, current_uri TEXT, name TEXT, hash TEXT)")
+        db.execSQL("CREATE TABLE important_files (root_uri TEXT, parent_path TEXT, name TEXT, hash TEXT, PRIMARY KEY(root_uri,parent_path,name,hash))")
     }
     override fun onUpgrade(db: android.database.sqlite.SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
@@ -540,6 +546,9 @@ class LocalStore(activity: Activity) : android.database.sqlite.SQLiteOpenHelper(
                 val values = android.content.ContentValues().apply { put("root_uri", legacy); put("parent_path", "") }
                 db.update("vault", values, "root_uri IS NULL", null)
             }
+        }
+        if (oldVersion < 3) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS important_files (root_uri TEXT, parent_path TEXT, name TEXT, hash TEXT, PRIMARY KEY(root_uri,parent_path,name,hash))")
         }
     }
     fun replaceScan(rows: List<MainActivity.FileRow>) {
@@ -592,6 +601,20 @@ class LocalStore(activity: Activity) : android.database.sqlite.SQLiteOpenHelper(
     }
     fun vaultGet(id:Long): VaultItem? = vaultAll().firstOrNull { it.id == id }
     fun vaultDelete(id:Long) { writableDatabase.delete("vault", "id=?", arrayOf(id.toString())) }
+    fun markImportant(item: VaultItem) {
+        val values = android.content.ContentValues().apply {
+            put("root_uri", item.rootUri); put("parent_path", item.parentPath)
+            put("name", item.name); put("hash", item.hash)
+        }
+        writableDatabase.insertWithOnConflict("important_files", null, values, android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE)
+        log("KEEP", "تم اعتبار ${item.name} ملفاً مهماً؛ سيُفضّل الاحتفاظ به في الفحوص القادمة.")
+    }
+    fun isImportant(row: MainActivity.FileRow): Boolean {
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM important_files WHERE root_uri=? AND parent_path=? AND name=? AND hash=? LIMIT 1",
+            arrayOf(row.rootUri, row.parentPath, row.name, row.hash)
+        ).use { return it.moveToFirst() }
+    }
     fun moveAdd(r: MainActivity.FileRow, current:String, parent:String) {
         val v = android.content.ContentValues().apply { put("original_uri",r.uri);put("current_uri",current);put("name",r.name);put("hash",r.hash) }
         writableDatabase.insert("moves",null,v)
