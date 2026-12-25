@@ -159,7 +159,15 @@ class MainActivity : Activity() {
         if (requestCode == pickerCode && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
             val flags = (data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION))
-            try { contentResolver.takePersistableUriPermission(uri, flags) } catch (_: Exception) {}
+            if (flags and Intent.FLAG_GRANT_READ_URI_PERMISSION == 0) {
+                showMessage("لم يمنح مزود الملفات صلاحية قراءة المجلد.")
+                return
+            }
+            try { contentResolver.takePersistableUriPermission(uri, flags) }
+            catch (e: Exception) {
+                showMessage("تعذر حفظ صلاحية الوصول للمجلد: ${e.message ?: "رفض مزود الملفات"}")
+                return
+            }
             if (treeUris.none { it == uri }) treeUris.add(uri)
             persistFolders()
             refreshHome()
@@ -272,14 +280,14 @@ class MainActivity : Activity() {
         if (duplicateGroups.isEmpty()) addText("لا توجد نتائج. نفّذ الفحص أولاً.")
         duplicateGroups.forEachIndexed { idx, group ->
             addText("مجموعة ${idx + 1} — ${formatSize(group.first().size)} — ${group.size} نسخ")
-            group.forEachIndexed { i, row ->
-                addText("${if (i == 0) "نسخة مرشحة للاحتفاظ" else "نسخة مكررة"}: ${row.name}")
+            val preferred = group.firstOrNull { db.isImportant(it) } ?: group.first()
+            group.forEach { row ->
+                addText("${if (row.uri == preferred.uri) "نسخة محفوظة" else "نسخة مطابقة زائدة"}: ${row.name}")
                 addText("الموقع: ${row.uri}")
             }
             addButton("استبعاد النسخ الزائدة إلى الخزينة") {
-                confirm("سيتم الاحتفاظ بأول نسخة في المجموعة ونقل النسخ الأخرى إلى خزينة التطبيق. لا يتم الحذف النهائي. تابع؟") {
-                    val preferred = group.firstOrNull { db.isImportant(it) } ?: group.first()
-                quarantine(group.filterNot { it.uri == preferred.uri })
+                confirm("سيتم الاحتفاظ بالنسخة المحفوظة ونقل باقي النسخ المطابقة إلى خزينة التطبيق. لا يتم الحذف النهائي. تابع؟") {
+                    quarantine(group.filterNot { it.uri == preferred.uri })
                 }
             }
         }
@@ -325,7 +333,8 @@ class MainActivity : Activity() {
                     }
                     // Register the verified vault copy before touching the original.
                     // If the provider refuses deletion, roll back the record and copied file.
-                    val vaultId = db.vaultAdd(row, target.absolutePath)
+                    val vaultId = try { db.vaultAdd(row, target.absolutePath) }
+                    catch (e: Exception) { target.delete(); throw e }
                     if (!source.delete()) {
                         db.vaultDelete(vaultId)
                         target.delete()
