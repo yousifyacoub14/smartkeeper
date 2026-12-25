@@ -46,20 +46,28 @@ class MainActivity : Activity() {
     private lateinit var body: LinearLayout
     private lateinit var rootLayout: LinearLayout
     private lateinit var db: LocalStore
-    private var treeUri: Uri? = null
+    private var treeUris = mutableListOf<Uri>()
     private var files = mutableListOf<FileRow>()
     private var duplicateGroups: List<List<FileRow>> = emptyList()
     private var busy = false
 
     data class FileRow(
         val uri: String, val name: String, val size: Long, val modified: Long,
-        val mime: String, val category: String, val hash: String
+        val mime: String, val category: String, val hash: String,
+        val rootUri: String, val parentPath: String
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         db = LocalStore(this)
-        treeUri = getSharedPreferences("sk", MODE_PRIVATE).getString("tree", null)?.let(Uri::parse)
+        val prefs = getSharedPreferences("sk", MODE_PRIVATE)
+        val savedTrees = prefs.getString("trees", null)
+        treeUris = if (savedTrees != null) {
+            try { val a = JSONArray(savedTrees); MutableList(a.length()) { Uri.parse(a.getString(it)) } }
+            catch (_: Exception) { mutableListOf() }
+        } else {
+            prefs.getString("tree", null)?.let { mutableListOf(Uri.parse(it)) } ?: mutableListOf()
+        }
         renderHome()
     }
 
@@ -97,10 +105,20 @@ class MainActivity : Activity() {
 
     private fun refreshHome() {
         body.removeAllViews()
-        val chosen = treeUri?.let { DocumentFile.fromTreeUri(this, it) }
-        status.text = if (chosen != null) "المجلد المحدد: ${chosen.name ?: "مجلد"}. الفحص محلي ولا يرسل بيانات." else "اختر مجلداً ليكون نطاق عمل SmartKeeper."
-        addButton("اختيار مجلد") { chooseFolder() }
-        addButton("فحص الملفات") { scan() }.isEnabled = chosen?.canRead() == true && !busy
+        val validRoots = treeUris.mapNotNull { uri -> DocumentFile.fromTreeUri(this, uri)?.takeIf { it.canRead() } }
+        status.text = if (validRoots.isNotEmpty()) "المجلدات المحددة: ${validRoots.size}. الفحص محلي ولا يرسل بيانات." else "أضف مجلداً أو أكثر ليكونوا نطاق عمل SmartKeeper."
+        addButton("إضافة مجلد") { chooseFolder() }
+        treeUris.forEachIndexed { index, uri ->
+            val label = DocumentFile.fromTreeUri(this, uri)?.name ?: "مجلد غير متاح"
+            val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            line.addView(TextView(this).apply { text = "${index + 1}. $label"; textSize = 13f }, LinearLayout.LayoutParams(0, -2, 1f))
+            line.addView(Button(this).apply {
+                text = "إزالة"
+                setOnClickListener { removeFolder(uri) }
+            })
+            body.addView(line, marginParams())
+        }
+        addButton("فحص جميع المجلدات") { scan() }.isEnabled = validRoots.isNotEmpty() && !busy
         addButton("عرض الملفات المصنفة") { showFiles() }
         addButton("مجموعات الملفات المتطابقة") { showDuplicates() }
         addButton("خزينة SmartKeeper") { showVault() }
@@ -108,6 +126,19 @@ class MainActivity : Activity() {
         addButton("التفضيلات والتعلم المحلي") { showPreferences() }
         addText("مهم: لا يوجد حذف نهائي تلقائي. أي استبعاد يتم إلى الخزينة فقط بعد تأكيدك. لا يتم اتخاذ قرار بناءً على تشابه الصور أو الأسماء.")
         addText("الفحص لا يشمل مجلدات التطبيقات الخاصة أو كل الجهاز؛ أندرويد يحدد نطاق الوصول من خلال المجلد الذي تختاره.")
+    }
+
+    private fun persistFolders() {
+        val array = JSONArray()
+        treeUris.forEach { array.put(it.toString()) }
+        getSharedPreferences("sk", MODE_PRIVATE).edit().putString("trees", array.toString()).remove("tree").apply()
+    }
+
+    private fun removeFolder(uri: Uri) {
+        treeUris.removeAll { it == uri }
+        try { contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) } catch (_: Exception) {}
+        persistFolders()
+        refreshHome()
     }
 
     private fun chooseFolder() {
@@ -124,21 +155,30 @@ class MainActivity : Activity() {
             val uri = data?.data ?: return
             val flags = (data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION))
             try { contentResolver.takePersistableUriPermission(uri, flags) } catch (_: Exception) {}
-            treeUri = uri
-            getSharedPreferences("sk", MODE_PRIVATE).edit().putString("tree", uri.toString()).apply()
+            if (treeUris.none { it == uri }) treeUris.add(uri)
+            persistFolders()
             refreshHome()
         }
     }
 
     private fun scan() {
-        val uri = treeUri ?: return
+        val roots = treeUris.distinct()
+        if (roots.isEmpty()) { showMessage("أضف مجلداً واحداً على الأقل."); return }
         if (busy) return
-        setBusy(true, "جاري فحص المجلد… لا يتم تعديل الملفات.")
+        setBusy(true, "جاري فحص جميع المجلدات… لا يتم تعديل الملفات.")
         executor.execute {
             try {
-                val root = DocumentFile.fromTreeUri(this, uri) ?: error("تعذر فتح المجلد")
                 val scanned = mutableListOf<FileRow>()
-                walk(root, scanned)
+                val seenUris = mutableSetOf<String>()
+                var readableRoots = 0
+                roots.forEach { uri ->
+                    val root = DocumentFile.fromTreeUri(this, uri) ?: return@forEach
+                    if (root.canRead()) {
+                        readableRoots++
+                        walk(root, scanned, uri.toString(), "", seenUris)
+                    }
+                }
+                if (readableRoots == 0) error("لا يوجد مجلد محدد يمكن قراءته")
                 val dupes = scanned.filter { it.size >= 0 }.groupBy { it.size }
                     .filterValues { it.size > 1 }.values.flatMap { sameSize ->
                         sameSize.groupBy { it.hash }.values.filter { it.size > 1 }
@@ -157,14 +197,17 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun walk(dir: DocumentFile, out: MutableList<FileRow>) {
+    private fun walk(dir: DocumentFile, out: MutableList<FileRow>, rootUri: String, parentPath: String, seenUris: MutableSet<String>) {
         for (f in dir.listFiles()) {
-            if (f.isDirectory) walk(f, out)
-            else if (f.isFile && f.canRead()) {
+            if (f.isDirectory) {
+                val childName = f.name ?: continue
+                val childPath = if (parentPath.isEmpty()) childName else "$parentPath/$childName"
+                walk(f, out, rootUri, childPath, seenUris)
+            } else if (f.isFile && f.canRead() && seenUris.add(f.uri.toString())) {
                 val size = f.length()
                 val hash = try { sha256(f.uri) } catch (_: Exception) { "UNREADABLE-${UUID.randomUUID()}" }
                 out.add(FileRow(f.uri.toString(), f.name ?: "بدون_اسم", size, f.lastModified(),
-                    f.type ?: "application/octet-stream", categoryFor(f.name ?: ""), hash))
+                    f.type ?: "application/octet-stream", categoryFor(f.name ?: ""), hash, rootUri, parentPath))
             }
         }
     }
@@ -270,7 +313,12 @@ class MainActivity : Activity() {
                         target.delete()
                         error("مزود الملفات رفض إزالة الأصل؛ لم يتم الاحتفاظ بنسخة خزينة")
                     }
-                    db.vaultAdd(row, target.absolutePath)
+                        val vaultId = db.vaultAdd(row, target.absolutePath)
+                    if (!source.delete()) {
+                        db.vaultDelete(vaultId)
+                        target.delete()
+                        error("مزود الملفات رفض إزالة الأصل؛ لم يتم نقل الملف")
+                    }
                     db.log("VAULT", "تم استبعاد ${row.name} إلى الخزينة")
                     success++
                 } catch (e: Exception) { errors.add("${row.name}: ${e.message}") }
@@ -318,9 +366,14 @@ class MainActivity : Activity() {
             var message = "تعذر الاسترجاع."
             try {
                 // SAF URI may no longer resolve after source deletion; recover to selected folder.
-                val parentUri = item.parentUri?.let(Uri::parse)
-                val parent = parentUri?.let { DocumentFile.fromTreeUri(this, it) }
-                if (parent == null || !parent.canWrite()) error("المجلد الأصلي غير متاح أو لا يسمح بالكتابة.")
+                val rootUri = Uri.parse(item.rootUri)
+                var parent = DocumentFile.fromTreeUri(this, rootUri) ?: error("المجلد الأصلي غير متاح.")
+                if (item.parentPath.isNotBlank()) {
+                    item.parentPath.split("/").forEach { segment ->
+                        parent = parent.findFile(segment) ?: error("المجلد الأصلي لم يعد موجوداً: $segment")
+                    }
+                }
+                if (!parent.canWrite()) error("المجلد الأصلي لا يسمح بالكتابة.")
                 if (parent.findFile(item.name) != null) error("يوجد ملف بنفس الاسم في المكان الأصلي؛ لم يتم استبداله.")
                 val created = parent.createFile(item.mime, item.name) ?: error("تعذر إنشاء الملف المسترجع.")
                 contentResolver.openOutputStream(created.uri)?.use { out ->
@@ -339,7 +392,7 @@ class MainActivity : Activity() {
     }
 
     private fun organizeFile(row: FileRow) {
-        val root = treeUri?.let { DocumentFile.fromTreeUri(this, it) } ?: return
+        val root = DocumentFile.fromTreeUri(this, Uri.parse(row.rootUri)) ?: return
         val folderName = row.category
         confirm("نقل ${row.name} إلى مجلد $folderName داخل المجلد المختار؟") {
             val dest = root.findFile(folderName) ?: root.createDirectory(folderName)
@@ -460,17 +513,24 @@ class MainActivity : Activity() {
 }
 
 /** Lightweight persistent local store using SQLite; no third-party cloud/database. */
-class LocalStore(activity: Activity) : android.database.sqlite.SQLiteOpenHelper(activity, "smartkeeper.db", null, 1) {
+class LocalStore(activity: Activity) : android.database.sqlite.SQLiteOpenHelper(activity, "smartkeeper.db", null, 2) {
     private val appContext: android.content.Context = activity.applicationContext
     override fun onCreate(db: android.database.sqlite.SQLiteDatabase) {
         db.execSQL("""CREATE TABLE vault (
             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, size INTEGER, mime TEXT,
-            hash TEXT, original_uri TEXT, parent_uri TEXT, vault_path TEXT, created INTEGER)""")
+            hash TEXT, original_uri TEXT, parent_uri TEXT, root_uri TEXT, parent_path TEXT, vault_path TEXT, created INTEGER)""")
         db.execSQL("CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, detail TEXT, created INTEGER)")
         db.execSQL("CREATE TABLE scan (uri TEXT PRIMARY KEY, name TEXT, size INTEGER, category TEXT, hash TEXT, modified INTEGER)")
         db.execSQL("CREATE TABLE moves (id INTEGER PRIMARY KEY AUTOINCREMENT, original_uri TEXT, current_uri TEXT, name TEXT, hash TEXT)")
     }
-    override fun onUpgrade(db: android.database.sqlite.SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    override fun onUpgrade(db: android.database.sqlite.SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE vault ADD COLUMN root_uri TEXT")
+            db.execSQL("ALTER TABLE vault ADD COLUMN parent_path TEXT")
+            val legacy = appContext.getSharedPreferences("sk", android.content.Context.MODE_PRIVATE).getString("tree", null)
+            if (legacy != null) db.execSQL("UPDATE vault SET root_uri = '$legacy', parent_path = ''")
+        }
+    }
     fun replaceScan(rows: List<MainActivity.FileRow>) {
         writableDatabase.beginTransaction()
         try {
@@ -501,21 +561,21 @@ class LocalStore(activity: Activity) : android.database.sqlite.SQLiteOpenHelper(
         }
         return out
     }
-    data class VaultItem(val id:Long,val name:String,val size:Long,val mime:String,val hash:String,val originalUri:String,val parentUri:String?,val vaultPath:String)
-    fun vaultAdd(r: MainActivity.FileRow, path:String) {
+    data class VaultItem(val id:Long,val name:String,val size:Long,val mime:String,val hash:String,val originalUri:String,val rootUri:String,val parentPath:String,val vaultPath:String)
+    fun vaultAdd(r: MainActivity.FileRow, path:String): Long {
         // SAF parent derivation is provider-specific. Store the selected tree as a safe restore destination.
-        val selectedTree = appContext.getSharedPreferences("sk", android.content.Context.MODE_PRIVATE)
-            .getString("tree", null)
         val v = android.content.ContentValues().apply {
             put("name", r.name); put("size", r.size); put("mime", r.mime); put("hash", r.hash)
-            put("original_uri", r.uri); put("parent_uri", selectedTree); put("vault_path", path); put("created", System.currentTimeMillis())
+            put("original_uri", r.uri); put("root_uri", r.rootUri); put("parent_path", r.parentPath)
+            put("vault_path", path); put("created", System.currentTimeMillis())
         }
-        writableDatabase.insert("vault", null, v)
+        val id = writableDatabase.insertOrThrow("vault", null, v)
+        return id
     }
     fun vaultAll(): List<VaultItem> {
         val out = mutableListOf<VaultItem>()
-        readableDatabase.rawQuery("SELECT id,name,size,mime,hash,original_uri,parent_uri,vault_path FROM vault ORDER BY id DESC", null).use { c ->
-            while (c.moveToNext()) out.add(VaultItem(c.getLong(0),c.getString(1),c.getLong(2),c.getString(3),c.getString(4),c.getString(5),c.getString(6),c.getString(7)))
+        readableDatabase.rawQuery("SELECT id,name,size,mime,hash,original_uri,root_uri,parent_path,vault_path FROM vault ORDER BY id DESC", null).use { c ->
+            while (c.moveToNext()) out.add(VaultItem(c.getLong(0),c.getString(1),c.getLong(2),c.getString(3),c.getString(4),c.getString(5),c.getString(6) ?: "",c.getString(7) ?: "",c.getString(8)))
         }
         return out
     }
