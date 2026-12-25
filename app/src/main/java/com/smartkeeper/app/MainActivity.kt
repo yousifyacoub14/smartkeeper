@@ -108,6 +108,11 @@ class MainActivity : Activity() {
         val validRoots = treeUris.mapNotNull { uri -> DocumentFile.fromTreeUri(this, uri)?.takeIf { it.canRead() } }
         status.text = if (validRoots.isNotEmpty()) "المجلدات المحددة: ${validRoots.size}. الفحص محلي ولا يرسل بيانات." else "أضف مجلداً أو أكثر ليكونوا نطاق عمل SmartKeeper."
         addButton("إضافة مجلد") { chooseFolder() }
+        val automatic = getSharedPreferences("sk", MODE_PRIVATE).getBoolean("auto_mode", true)
+        addButton(if (automatic) "الوضع التلقائي: مفعّل" else "الوضع التلقائي: متوقف") {
+            getSharedPreferences("sk", MODE_PRIVATE).edit().putBoolean("auto_mode", !automatic).apply()
+            refreshHome()
+        }
         treeUris.forEachIndexed { index, uri ->
             val label = DocumentFile.fromTreeUri(this, uri)?.name ?: "مجلد غير متاح"
             val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -190,6 +195,12 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     setBusy(false, "اكتمل الفحص: ${scanned.size} ملفاً، ${dupes.size} مجموعة تكرار.")
                     showFiles()
+                    val autoEnabled = getSharedPreferences("sk", MODE_PRIVATE).getBoolean("auto_mode", true)
+                    if (autoEnabled && dupes.isNotEmpty()) {
+                        val redundant = dupes.flatMap { it.drop(1) }
+                        status.text = "الوضع التلقائي: نقل ${redundant.size} نسخة مطابقة إلى الخزينة؛ النسخة الأصلية لا تُحذف نهائياً."
+                        quarantine(redundant)
+                    }
                 }
             } catch (e: Exception) {
                 runOnUiThread { setBusy(false, "تعذر الفحص: ${e.message ?: "خطأ غير معروف"}") }
@@ -344,7 +355,7 @@ class MainActivity : Activity() {
         addText("الخزينة: ${entries.size} ملف. لا توجد مدة انتهاء تلقائية.")
         if (entries.isEmpty()) addText("الخزينة فارغة.")
         entries.forEach { item ->
-            addText("${item.name}\n${formatSize(item.size)} • ${item.originalUri}")
+            addText("${item.name}\n${formatSize(item.size)} • سبب الإيداع: نسخة مطابقة ببصمة SHA-256\nالمسار الأصلي: ${item.originalUri}")
             addButton("استرجاع إلى المكان الأصلي") { restore(item.id) }
             addButton("حذف نهائي بموافقتك") {
                 confirm("هذا حذف نهائي لا يمكن التراجع عنه. هل تؤكد حذف ${item.name}؟") {
