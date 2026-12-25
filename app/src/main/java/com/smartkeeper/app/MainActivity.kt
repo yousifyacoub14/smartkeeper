@@ -308,16 +308,13 @@ class MainActivity : Activity() {
                     if (target.length() != row.size || copiedHash != row.hash) {
                         target.delete(); error("فشل التحقق من النسخة")
                     }
-                    val deleted = source.delete()
-                    if (!deleted) {
-                        target.delete()
-                        error("مزود الملفات رفض إزالة الأصل؛ لم يتم الاحتفاظ بنسخة خزينة")
-                    }
-                        val vaultId = db.vaultAdd(row, target.absolutePath)
+                    // Register the verified vault copy before touching the original.
+                    // If the provider refuses deletion, roll back the record and copied file.
+                    val vaultId = db.vaultAdd(row, target.absolutePath)
                     if (!source.delete()) {
                         db.vaultDelete(vaultId)
                         target.delete()
-                        error("مزود الملفات رفض إزالة الأصل؛ لم يتم نقل الملف")
+                        error("مزود الملفات رفض إزالة الأصل؛ ظل الملف الأصلي في مكانه.")
                     }
                     db.log("VAULT", "تم استبعاد ${row.name} إلى الخزينة")
                     success++
@@ -528,7 +525,10 @@ class LocalStore(activity: Activity) : android.database.sqlite.SQLiteOpenHelper(
             db.execSQL("ALTER TABLE vault ADD COLUMN root_uri TEXT")
             db.execSQL("ALTER TABLE vault ADD COLUMN parent_path TEXT")
             val legacy = appContext.getSharedPreferences("sk", android.content.Context.MODE_PRIVATE).getString("tree", null)
-            if (legacy != null) db.execSQL("UPDATE vault SET root_uri = '$legacy', parent_path = ''")
+            if (legacy != null) {
+                val values = android.content.ContentValues().apply { put("root_uri", legacy); put("parent_path", "") }
+                db.update("vault", values, "root_uri IS NULL", null)
+            }
         }
     }
     fun replaceScan(rows: List<MainActivity.FileRow>) {
