@@ -199,8 +199,10 @@ class MainActivity : Activity() {
                         sameSize.groupBy { it.hash }.values.filter { it.size > 1 }
                     }
                 val autoRedundant = dupes.flatMap { group ->
-                    val preferred = group.firstOrNull { db.isImportant(it) } ?: group.first()
-                    group.filterNot { it.uri == preferred.uri }
+                    val importantRows = group.filter { db.isImportant(it) }
+                    val keptUris = (if (importantRows.isNotEmpty()) importantRows else listOf(group.first()))
+                        .map { it.uri }.toSet()
+                    group.filterNot { it.uri in keptUris }
                 }
                 files = scanned
                 duplicateGroups = dupes
@@ -282,14 +284,16 @@ class MainActivity : Activity() {
         if (duplicateGroups.isEmpty()) addText("لا توجد نتائج. نفّذ الفحص أولاً.")
         duplicateGroups.forEachIndexed { idx, group ->
             addText("مجموعة ${idx + 1} — ${formatSize(group.first().size)} — ${group.size} نسخ")
-            val preferred = group.firstOrNull { db.isImportant(it) } ?: group.first()
+            val importantRows = group.filter { db.isImportant(it) }
+            val keptUris = (if (importantRows.isNotEmpty()) importantRows else listOf(group.first()))
+                .map { it.uri }.toSet()
             group.forEach { row ->
-                addText("${if (row.uri == preferred.uri) "نسخة محفوظة" else "نسخة مطابقة زائدة"}: ${row.name}")
+                addText("${if (row.uri in keptUris) "نسخة محفوظة" else "نسخة مطابقة زائدة"}: ${row.name}")
                 addText("الموقع: ${row.uri}")
             }
             addButton("استبعاد النسخ الزائدة إلى الخزينة") {
-                confirm("سيتم الاحتفاظ بالنسخة المحفوظة ونقل باقي النسخ المطابقة إلى خزينة التطبيق. لا يتم الحذف النهائي. تابع؟") {
-                    quarantine(group.filterNot { it.uri == preferred.uri })
+                confirm("سيتم الاحتفاظ بكل نسخة علّمتها كمهمة، أو بنسخة واحدة عند عدم وجود تفضيل. تابع؟") {
+                    quarantine(group.filterNot { it.uri in keptUris })
                 }
             }
         }
