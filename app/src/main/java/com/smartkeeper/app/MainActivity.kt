@@ -159,7 +159,7 @@ class MainActivity : Activity() {
         if (requestCode == pickerCode && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
             val flags = (data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION))
-            if (flags and Intent.FLAG_GRANT_READ_URI_PERMISSION == 0) {
+            if ((flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) == 0) {
                 showMessage("لم يمنح مزود الملفات صلاحية قراءة المجلد.")
                 return
             }
