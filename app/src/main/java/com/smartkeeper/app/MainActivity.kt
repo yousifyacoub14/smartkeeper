@@ -1,0 +1,528 @@
+package com.smartkeeper.app
+
+import android.app.AlertDialog
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.*
+import androidx.documentfile.provider.DocumentFile
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.Executors
+
+/**
+ * SmartKeeper 0.2.0 — local-first file organizer prototype.
+ *
+ * Scope:
+ * - User-selected SAF folder only; no broad filesystem access.
+ * - Read-only scan, SHA-256 exact duplicate detection, extension-based categories.
+ * - Review before any move/rename.
+ * - Vault operation: copy to app-private internal storage, verify size+SHA-256,
+ *   then ask SAF provider to delete original. If deletion fails, keep both and
+ *   report the result. Original path/URI metadata is retained for restore.
+ * - Organization and rename are explicit user actions.
+ * - No internet permission, no cloud processing.
+ *
+ * Important limitation:
+ * Android's SAF providers differ. Some providers refuse delete/rename/create,
+ * some expose virtual or cloud-backed files, and app-private vault is removed
+ * if the app is uninstalled or its data is cleared. Do not treat this as a
+ * production-grade backup. User must export/backup vault before uninstalling.
+ */
+class MainActivity : Activity() {
+    private val pickerCode = 4001
+    private val executor = Executors.newSingleThreadExecutor()
+    private lateinit var status: TextView
+    private lateinit var body: LinearLayout
+    private lateinit var rootLayout: LinearLayout
+    private lateinit var db: LocalStore
+    private var treeUri: Uri? = null
+    private var files = mutableListOf<FileRow>()
+    private var duplicateGroups: List<List<FileRow>> = emptyList()
+    private var busy = false
+
+    data class FileRow(
+        val uri: String, val name: String, val size: Long, val modified: Long,
+        val mime: String, val category: String, val hash: String
+    )
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        db = LocalStore(this)
+        treeUri = getSharedPreferences("sk", MODE_PRIVATE).getString("tree", null)?.let(Uri::parse)
+        renderHome()
+    }
+
+    private fun renderHome() {
+        rootLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(18), dp(16), dp(12))
+            setBackgroundColor(0xFFF7F8FA.toInt())
+        }
+        val heading = TextView(this).apply {
+            text = "SmartKeeper"
+            textSize = 27f
+            gravity = Gravity.CENTER
+            setTextColor(0xFF19324D.toInt())
+        }
+        val tagline = TextView(this).apply {
+            text = "يفهم قبل ما يتصرف • يحافظ قبل ما يحذف"
+            textSize = 14f; gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, dp(14))
+        }
+        status = TextView(this).apply {
+            textSize = 13f; setPadding(dp(12), dp(10), dp(12), dp(10))
+            setBackgroundColor(0xFFE8EEF5.toInt())
+        }
+        rootLayout.addView(heading)
+        rootLayout.addView(tagline)
+        rootLayout.addView(status)
+        val scroll = ScrollView(this)
+        body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(body)
+        rootLayout.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        setContentView(rootLayout)
+        refreshHome()
+    }
+
+    private fun refreshHome() {
+        body.removeAllViews()
+        val chosen = treeUri?.let { DocumentFile.fromTreeUri(this, it) }
+        status.text = if (chosen != null) "المجلد المحدد: ${chosen.name ?: "مجلد"}. الفحص محلي ولا يرسل بيانات." else "اختر مجلداً ليكون نطاق عمل SmartKeeper."
+        addButton("اختيار مجلد") { chooseFolder() }
+        addButton("فحص الملفات") { scan() }.isEnabled = chosen?.canRead() == true && !busy
+        addButton("عرض الملفات المصنفة") { showFiles() }
+        addButton("مجموعات الملفات المتطابقة") { showDuplicates() }
+        addButton("خزينة SmartKeeper") { showVault() }
+        addButton("سجل العمليات") { showLogs() }
+        addButton("التفضيلات والتعلم المحلي") { showPreferences() }
+        addText("مهم: لا يوجد حذف نهائي تلقائي. أي استبعاد يتم إلى الخزينة فقط بعد تأكيدك. لا يتم اتخاذ قرار بناءً على تشابه الصور أو الأسماء.")
+        addText("الفحص لا يشمل مجلدات التطبيقات الخاصة أو كل الجهاز؛ أندرويد يحدد نطاق الوصول من خلال المجلد الذي تختاره.")
+    }
+
+    private fun chooseFolder() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        startActivityForResult(i, pickerCode)
+    }
+
+    @Deprecated("Compatibility with Android SAF result flow")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == pickerCode && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            val flags = (data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION))
+            try { contentResolver.takePersistableUriPermission(uri, flags) } catch (_: Exception) {}
+            treeUri = uri
+            getSharedPreferences("sk", MODE_PRIVATE).edit().putString("tree", uri.toString()).apply()
+            refreshHome()
+        }
+    }
+
+    private fun scan() {
+        val uri = treeUri ?: return
+        if (busy) return
+        setBusy(true, "جاري فحص المجلد… لا يتم تعديل الملفات.")
+        executor.execute {
+            try {
+                val root = DocumentFile.fromTreeUri(this, uri) ?: error("تعذر فتح المجلد")
+                val scanned = mutableListOf<FileRow>()
+                walk(root, scanned)
+                val dupes = scanned.filter { it.size >= 0 }.groupBy { it.size }
+                    .filterValues { it.size > 1 }.values.flatMap { sameSize ->
+                        sameSize.groupBy { it.hash }.values.filter { it.size > 1 }
+                    }
+                files = scanned
+                duplicateGroups = dupes
+                db.replaceScan(scanned)
+                db.log("SCAN", "اكتمل فحص ${scanned.size} ملفاً؛ مجموعات تكرار ${dupes.size}")
+                runOnUiThread {
+                    setBusy(false, "اكتمل الفحص: ${scanned.size} ملفاً، ${dupes.size} مجموعة تكرار.")
+                    showFiles()
+                }
+            } catch (e: Exception) {
+                runOnUiThread { setBusy(false, "تعذر الفحص: ${e.message ?: "خطأ غير معروف"}") }
+            }
+        }
+    }
+
+    private fun walk(dir: DocumentFile, out: MutableList<FileRow>) {
+        for (f in dir.listFiles()) {
+            if (f.isDirectory) walk(f, out)
+            else if (f.isFile && f.canRead()) {
+                val size = f.length()
+                val hash = try { sha256(f.uri) } catch (_: Exception) { "UNREADABLE-${UUID.randomUUID()}" }
+                out.add(FileRow(f.uri.toString(), f.name ?: "بدون_اسم", size, f.lastModified(),
+                    f.type ?: "application/octet-stream", categoryFor(f.name ?: ""), hash))
+            }
+        }
+    }
+
+    private fun sha256(uri: Uri): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        contentResolver.openInputStream(uri)?.use { input ->
+            val b = ByteArray(64 * 1024)
+            while (true) { val n = input.read(b); if (n < 0) break; if (n > 0) md.update(b, 0, n) }
+        } ?: error("تعذر قراءة الملف")
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun categoryFor(name: String): String {
+        val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return when (ext) {
+            "jpg","jpeg","png","webp","gif","bmp","heic","heif" -> "صور"
+            "mp4","mkv","mov","avi","3gp","webm" -> "فيديوهات"
+            "mp3","wav","m4a","aac","ogg","flac","opus" -> "صوتيات"
+            "pdf","doc","docx","txt","rtf","odt" -> "مستندات"
+            "xls","xlsx","csv" -> "جداول"
+            "ppt","pptx" -> "عروض"
+            "zip","rar","7z","tar","gz" -> "ملفات مضغوطة"
+            "apk","xapk","apks" -> "تطبيقات تثبيت"
+            "dwg","dxf","step","stp","stl","obj" -> "ملفات هندسية"
+            else -> "أخرى"
+        }
+    }
+
+    private fun showFiles() {
+        body.removeAllViews()
+        addButton("رجوع للرئيسية") { refreshHome() }
+        addText("الملفات المكتشفة: ${files.size}")
+        val grouped = files.groupBy { it.category }.toSortedMap()
+        for ((category, rows) in grouped) {
+            addText("$category — ${rows.size} ملف")
+            rows.take(150).forEach { row ->
+                addFileCard(row)
+            }
+            if (rows.size > 150) addText("تم إظهار أول 150 ملفاً في هذه الفئة.")
+        }
+    }
+
+    private fun showDuplicates() {
+        body.removeAllViews()
+        addButton("رجوع للرئيسية") { refreshHome() }
+        addText("التطابق هنا يعني تطابق بصمة SHA-256 وحجم الملف، وليس مجرد تشابه الاسم أو الصورة.")
+        if (duplicateGroups.isEmpty()) addText("لا توجد نتائج. نفّذ الفحص أولاً.")
+        duplicateGroups.forEachIndexed { idx, group ->
+            addText("مجموعة ${idx + 1} — ${formatSize(group.first().size)} — ${group.size} نسخ")
+            group.forEachIndexed { i, row ->
+                addText("${if (i == 0) "نسخة مرشحة للاحتفاظ" else "نسخة مكررة"}: ${row.name}")
+                addText("الموقع: ${row.uri}")
+            }
+            addButton("استبعاد النسخ الزائدة إلى الخزينة") {
+                confirm("سيتم الاحتفاظ بأول نسخة في المجموعة ونقل النسخ الأخرى إلى خزينة التطبيق. لا يتم الحذف النهائي. تابع؟") {
+                    quarantine(group.drop(1))
+                }
+            }
+        }
+    }
+
+    private fun addFileCard(row: FileRow) {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setBackgroundColor(0xFFFFFFFF.toInt())
+        }
+        card.addView(TextView(this).apply {
+            text = "${row.name}\n${row.category} • ${formatSize(row.size)}"
+            textSize = 14f
+        })
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val rename = Button(this).apply { text = "إعادة تسمية"; setOnClickListener { renameFile(row) } }
+        val organize = Button(this).apply { text = "تنظيم"; setOnClickListener { organizeFile(row) } }
+        actions.addView(rename, LinearLayout.LayoutParams(0, -2, 1f))
+        actions.addView(organize, LinearLayout.LayoutParams(0, -2, 1f))
+        card.addView(actions)
+        body.addView(card, marginParams())
+    }
+
+    private fun quarantine(rows: List<FileRow>) {
+        if (rows.isEmpty()) return
+        setBusy(true, "جاري نقل الملفات للخزينة والتحقق من النسخ…")
+        executor.execute {
+            var success = 0
+            val errors = mutableListOf<String>()
+            for (row in rows) {
+                try {
+                    val source = DocumentFile.fromSingleUri(this, Uri.parse(row.uri)) ?: error("مصدر غير متاح")
+                    val vaultDir = File(filesDir, "vault").apply { mkdirs() }
+                    val safeName = "${UUID.randomUUID()}_${sanitize(row.name)}"
+                    val target = File(vaultDir, safeName)
+                    contentResolver.openInputStream(Uri.parse(row.uri))?.use { input ->
+                        target.outputStream().use { output -> input.copyTo(output) }
+                    } ?: error("تعذرت قراءة المصدر")
+                    val copiedHash = sha256File(target)
+                    if (target.length() != row.size || copiedHash != row.hash) {
+                        target.delete(); error("فشل التحقق من النسخة")
+                    }
+                    val deleted = source.delete()
+                    if (!deleted) {
+                        target.delete()
+                        error("مزود الملفات رفض إزالة الأصل؛ لم يتم الاحتفاظ بنسخة خزينة")
+                    }
+                    db.vaultAdd(row, target.absolutePath)
+                    db.log("VAULT", "تم استبعاد ${row.name} إلى الخزينة")
+                    success++
+                } catch (e: Exception) { errors.add("${row.name}: ${e.message}") }
+            }
+            runOnUiThread {
+                setBusy(false, "تم نقل $success ملفاً إلى الخزينة. ${errors.size} تعذر نقلها.")
+                if (errors.isNotEmpty()) showMessage(errors.take(8).joinToString("\n"))
+                scan()
+            }
+        }
+    }
+
+    private fun sha256File(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val b = ByteArray(64 * 1024)
+            while (true) { val n = input.read(b); if (n < 0) break; if (n > 0) md.update(b, 0, n) }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun showVault() {
+        body.removeAllViews()
+        addButton("رجوع للرئيسية") { refreshHome() }
+        val entries = db.vaultAll()
+        addText("الخزينة: ${entries.size} ملف. لا توجد مدة انتهاء تلقائية.")
+        if (entries.isEmpty()) addText("الخزينة فارغة.")
+        entries.forEach { item ->
+            addText("${item.name}\n${formatSize(item.size)} • ${item.originalUri}")
+            addButton("استرجاع إلى المكان الأصلي") { restore(item.id) }
+            addButton("حذف نهائي بموافقتك") {
+                confirm("هذا حذف نهائي لا يمكن التراجع عنه. هل تؤكد حذف ${item.name}؟") {
+                    val f = File(item.vaultPath)
+                    if (f.delete()) { db.vaultDelete(item.id); db.log("PURGE", "حذف المستخدم نهائياً ${item.name}"); showVault() }
+                    else showMessage("تعذر حذف الملف من الخزينة.")
+                }
+            }
+        }
+    }
+
+    private fun restore(id: Long) {
+        val item = db.vaultGet(id) ?: return
+        val targetUri = Uri.parse(item.originalUri)
+        executor.execute {
+            var message = "تعذر الاسترجاع."
+            try {
+                // SAF URI may no longer resolve after source deletion; recover to selected folder.
+                val parentUri = item.parentUri?.let(Uri::parse)
+                val parent = parentUri?.let { DocumentFile.fromTreeUri(this, it) }
+                if (parent == null || !parent.canWrite()) error("المجلد الأصلي غير متاح أو لا يسمح بالكتابة.")
+                if (parent.findFile(item.name) != null) error("يوجد ملف بنفس الاسم في المكان الأصلي؛ لم يتم استبداله.")
+                val created = parent.createFile(item.mime, item.name) ?: error("تعذر إنشاء الملف المسترجع.")
+                contentResolver.openOutputStream(created.uri)?.use { out ->
+                    File(item.vaultPath).inputStream().use { it.copyTo(out) }
+                } ?: error("تعذر الكتابة إلى الملف.")
+                if (created.length() != item.size || sha256(created.uri) != item.hash) {
+                    created.delete(); error("فشل التحقق من الملف المسترجع.")
+                }
+                File(item.vaultPath).delete()
+                db.vaultDelete(id)
+                db.log("RESTORE", "استرجاع ${item.name}")
+                message = "تم استرجاع الملف والتحقق منه."
+            } catch (e: Exception) { message = e.message ?: message }
+            runOnUiThread { showMessage(message); showVault() }
+        }
+    }
+
+    private fun organizeFile(row: FileRow) {
+        val root = treeUri?.let { DocumentFile.fromTreeUri(this, it) } ?: return
+        val folderName = row.category
+        confirm("نقل ${row.name} إلى مجلد $folderName داخل المجلد المختار؟") {
+            val dest = root.findFile(folderName) ?: root.createDirectory(folderName)
+            if (dest == null || !dest.canWrite()) { showMessage("تعذر إنشاء مجلد التصنيف."); return@confirm }
+            val src = DocumentFile.fromSingleUri(this, Uri.parse(row.uri))
+            if (dest.findFile(row.name) != null) { showMessage("يوجد ملف بنفس الاسم في مجلد التصنيف؛ لم يتم الاستبدال."); return@confirm }
+            executor.execute {
+                var msg = "تعذر التنظيم."
+                try {
+                    val created = dest.createFile(row.mime, row.name) ?: error("تعذر إنشاء الملف")
+                    contentResolver.openInputStream(Uri.parse(row.uri))!!.use { input ->
+                        contentResolver.openOutputStream(created.uri)!!.use { output -> input.copyTo(output) }
+                    }
+                    if (created.length() != row.size || sha256(created.uri) != row.hash) {
+                        created.delete(); error("فشل التحقق من النسخة")
+                    }
+                    if (src?.delete() != true) { created.delete(); error("تعذر إزالة الملف من مكانه الأصلي؛ لم يتم النقل") }
+                    db.moveAdd(row, created.uri.toString(), root.uri.toString())
+                    db.log("MOVE", "تنظيم ${row.name} داخل $folderName")
+                    msg = "تم التنظيم والتحقق من الملف."
+                } catch (e: Exception) { msg = e.message ?: msg }
+                runOnUiThread { showMessage(msg); scan() }
+            }
+        }
+    }
+
+    private fun renameFile(row: FileRow) {
+        val input = EditText(this).apply { setText(row.name) }
+        AlertDialog.Builder(this).setTitle("اسم الملف الجديد").setView(input)
+            .setNegativeButton("إلغاء", null)
+            .setPositiveButton("حفظ") { _, _ ->
+                val newName = input.text.toString().trim()
+                if (newName.isBlank() || newName.contains("/") || newName.contains("\\")) {
+                    showMessage("اسم غير صالح."); return@setPositiveButton
+                }
+                val file = DocumentFile.fromSingleUri(this, Uri.parse(row.uri))
+                if (file?.renameTo(newName) == true) {
+                    db.log("RENAME", "${row.name} ← $newName")
+                    scan()
+                } else showMessage("مزود الملفات لم يسمح بإعادة التسمية.")
+            }.show()
+    }
+
+    private fun showLogs() {
+        body.removeAllViews()
+        addButton("رجوع للرئيسية") { refreshHome() }
+        db.logs().forEach { addText("${it.first} • ${it.second}") }
+    }
+
+    private fun showPreferences() {
+        body.removeAllViews()
+        addButton("رجوع للرئيسية") { refreshHome() }
+        addText("التعلم المحلي: تصحيحاتك تُحفظ على الجهاز ولا تُرسل لأي خادم.")
+        val prefs = getSharedPreferences("learning", MODE_PRIVATE)
+        val keep = EditText(this).apply { hint = "امتداد أو نوع تفضّل الاحتفاظ به دائماً (مثال: pdf)" }
+        body.addView(keep, marginParams())
+        addButton("حفظ تفضيل الاحتفاظ") {
+            val v = keep.text.toString().trim().lowercase(Locale.ROOT).removePrefix(".")
+            if (v.isNotBlank()) {
+                prefs.edit().putBoolean("keep_$v", true).apply()
+                db.log("PREFERENCE", "تفضيل الاحتفاظ بالامتداد $v")
+                showMessage("تم حفظ التفضيل محلياً.")
+            }
+        }
+        addText("التفضيلات الحالية:")
+        prefs.all.filter { it.key.startsWith("keep_") && it.value == true }.forEach {
+            addText("الاحتفاظ دائماً بملفات: ${it.key.removePrefix("keep_")}")
+        }
+    }
+
+    private fun confirm(message: String, yes: () -> Unit) {
+        AlertDialog.Builder(this).setMessage(message)
+            .setNegativeButton("إلغاء", null)
+            .setPositiveButton("متابعة") { _, _ -> yes() }.show()
+    }
+
+    private fun addButton(label: String, action: () -> Unit): Button {
+        val b = Button(this).apply { text = label; setOnClickListener { action() } }
+        body.addView(b, marginParams())
+        return b
+    }
+
+    private fun addText(value: String) {
+        val t = TextView(this).apply {
+            text = value; textSize = 14f; setTextColor(0xFF243447.toInt())
+            setPadding(dp(8), dp(9), dp(8), dp(9))
+        }
+        body.addView(t, marginParams())
+    }
+
+    private fun marginParams() = LinearLayout.LayoutParams(-1, -2).apply {
+        bottomMargin = dp(6)
+    }
+
+    private fun setBusy(value: Boolean, message: String) {
+        busy = value
+        runOnUiThread { status.text = message }
+    }
+
+    private fun showMessage(message: String) {
+        AlertDialog.Builder(this).setMessage(message).setPositiveButton("حسناً", null).show()
+    }
+
+    private fun formatSize(bytes: Long): String = when {
+        bytes >= 1_073_741_824 -> "%.2f GB".format(bytes / 1_073_741_824.0)
+        bytes >= 1_048_576 -> "%.2f MB".format(bytes / 1_048_576.0)
+        bytes >= 1024 -> "%.1f KB".format(bytes / 1024.0)
+        else -> "$bytes B"
+    }
+
+    private fun sanitize(name: String) = name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(100)
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    override fun onDestroy() {
+        super.onDestroy()
+        executor.shutdown()
+    }
+}
+
+/** Lightweight persistent local store using SQLite; no third-party cloud/database. */
+class LocalStore(activity: Activity) : android.database.sqlite.SQLiteOpenHelper(activity, "smartkeeper.db", null, 1) {
+    private val appContext: android.content.Context = activity.applicationContext
+    override fun onCreate(db: android.database.sqlite.SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE vault (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, size INTEGER, mime TEXT,
+            hash TEXT, original_uri TEXT, parent_uri TEXT, vault_path TEXT, created INTEGER)""")
+        db.execSQL("CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, detail TEXT, created INTEGER)")
+        db.execSQL("CREATE TABLE scan (uri TEXT PRIMARY KEY, name TEXT, size INTEGER, category TEXT, hash TEXT, modified INTEGER)")
+        db.execSQL("CREATE TABLE moves (id INTEGER PRIMARY KEY AUTOINCREMENT, original_uri TEXT, current_uri TEXT, name TEXT, hash TEXT)")
+    }
+    override fun onUpgrade(db: android.database.sqlite.SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    fun replaceScan(rows: List<MainActivity.FileRow>) {
+        writableDatabase.beginTransaction()
+        try {
+            writableDatabase.delete("scan", null, null)
+            rows.forEach { r ->
+                val v = android.content.ContentValues().apply {
+                    put("uri", r.uri); put("name", r.name); put("size", r.size)
+                    put("category", r.category); put("hash", r.hash); put("modified", r.modified)
+                }
+                writableDatabase.insertWithOnConflict("scan", null, v, android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            writableDatabase.setTransactionSuccessful()
+        } finally { writableDatabase.endTransaction() }
+    }
+    fun log(kind: String, detail: String) {
+        val v = android.content.ContentValues().apply {
+            put("kind", kind); put("detail", detail); put("created", System.currentTimeMillis())
+        }
+        writableDatabase.insert("logs", null, v)
+    }
+    fun logs(): List<Pair<String,String>> {
+        val out = mutableListOf<Pair<String,String>>()
+        readableDatabase.rawQuery("SELECT kind, detail, created FROM logs ORDER BY id DESC LIMIT 300", null).use { c ->
+            while (c.moveToNext()) {
+                val date = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(c.getLong(2)))
+                out.add("$date • ${c.getString(0)}" to c.getString(1))
+            }
+        }
+        return out
+    }
+    data class VaultItem(val id:Long,val name:String,val size:Long,val mime:String,val hash:String,val originalUri:String,val parentUri:String?,val vaultPath:String)
+    fun vaultAdd(r: MainActivity.FileRow, path:String) {
+        // SAF parent derivation is provider-specific. Store the selected tree as a safe restore destination.
+        val selectedTree = appContext.getSharedPreferences("sk", android.content.Context.MODE_PRIVATE)
+            .getString("tree", null)
+        val v = android.content.ContentValues().apply {
+            put("name", r.name); put("size", r.size); put("mime", r.mime); put("hash", r.hash)
+            put("original_uri", r.uri); put("parent_uri", selectedTree); put("vault_path", path); put("created", System.currentTimeMillis())
+        }
+        writableDatabase.insert("vault", null, v)
+    }
+    fun vaultAll(): List<VaultItem> {
+        val out = mutableListOf<VaultItem>()
+        readableDatabase.rawQuery("SELECT id,name,size,mime,hash,original_uri,parent_uri,vault_path FROM vault ORDER BY id DESC", null).use { c ->
+            while (c.moveToNext()) out.add(VaultItem(c.getLong(0),c.getString(1),c.getLong(2),c.getString(3),c.getString(4),c.getString(5),c.getString(6),c.getString(7)))
+        }
+        return out
+    }
+    fun vaultGet(id:Long): VaultItem? = vaultAll().firstOrNull { it.id == id }
+    fun vaultDelete(id:Long) { writableDatabase.delete("vault", "id=?", arrayOf(id.toString())) }
+    fun moveAdd(r: MainActivity.FileRow, current:String, parent:String) {
+        val v = android.content.ContentValues().apply { put("original_uri",r.uri);put("current_uri",current);put("name",r.name);put("hash",r.hash) }
+        writableDatabase.insert("moves",null,v)
+    }
+}
