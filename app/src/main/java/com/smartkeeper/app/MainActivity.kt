@@ -129,7 +129,7 @@ class MainActivity : Activity() {
         addButton("خزينة SmartKeeper") { showVault() }
         addButton("سجل العمليات") { showLogs() }
         addButton("التفضيلات والتعلم المحلي") { showPreferences() }
-        addText("مهم: لا يوجد حذف نهائي تلقائي. أي استبعاد يتم إلى الخزينة فقط بعد تأكيدك. لا يتم اتخاذ قرار بناءً على تشابه الصور أو الأسماء.")
+        addText("الوضع التلقائي ينقل النسخ المتطابقة تماماً إلى الخزينة فقط، ولا يحذفها نهائياً. التشابه في الاسم أو الصورة لا يكفي لاتخاذ قرار.")
         addText("الفحص لا يشمل مجلدات التطبيقات الخاصة أو كل الجهاز؛ أندرويد يحدد نطاق الوصول من خلال المجلد الذي تختاره.")
     }
 
@@ -141,7 +141,9 @@ class MainActivity : Activity() {
 
     private fun removeFolder(uri: Uri) {
         treeUris.removeAll { it == uri }
-        try { contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) } catch (_: Exception) {}
+        if (!db.hasVaultForRoot(uri.toString())) {
+            try { contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) } catch (_: Exception) {}
+        }
         persistFolders()
         refreshHome()
     }
@@ -374,10 +376,16 @@ class MainActivity : Activity() {
             addButton("حذف نهائي بموافقتك") {
                 confirm("هذا حذف نهائي لا يمكن التراجع عنه. هل تؤكد حذف ${item.name}؟") {
                     val f = File(item.vaultPath)
-                    if (f.delete()) { db.vaultDelete(item.id); db.log("PURGE", "حذف المستخدم نهائياً ${item.name}"); showVault() }
+                    if (f.delete()) { db.vaultDelete(item.id); releaseIfUnused(item.rootUri); db.log("PURGE", "حذف المستخدم نهائياً ${item.name}"); showVault() }
                     else showMessage("تعذر حذف الملف من الخزينة.")
                 }
             }
+        }
+    }
+
+    private fun releaseIfUnused(rootUri: String) {
+        if (treeUris.none { it.toString() == rootUri } && !db.hasVaultForRoot(rootUri)) {
+            try { contentResolver.releasePersistableUriPermission(Uri.parse(rootUri), Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) } catch (_: Exception) {}
         }
     }
 
@@ -406,6 +414,7 @@ class MainActivity : Activity() {
                 if (markImportant) db.markImportant(item)
                 File(item.vaultPath).delete()
                 db.vaultDelete(id)
+                releaseIfUnused(item.rootUri)
                 db.log("RESTORE", "استرجاع ${item.name}")
                 message = "تم استرجاع الملف والتحقق منه."
             } catch (e: Exception) { message = e.message ?: message }
@@ -610,6 +619,9 @@ class LocalStore(activity: Activity) : android.database.sqlite.SQLiteOpenHelper(
     }
     fun vaultGet(id:Long): VaultItem? = vaultAll().firstOrNull { it.id == id }
     fun vaultDelete(id:Long) { writableDatabase.delete("vault", "id=?", arrayOf(id.toString())) }
+    fun hasVaultForRoot(rootUri: String): Boolean {
+        readableDatabase.rawQuery("SELECT 1 FROM vault WHERE root_uri=? LIMIT 1", arrayOf(rootUri)).use { return it.moveToFirst() }
+    }
     fun markImportant(item: VaultItem) {
         val values = android.content.ContentValues().apply {
             put("root_uri", item.rootUri); put("parent_path", item.parentPath)
