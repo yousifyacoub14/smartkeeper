@@ -4,3 +4,8 @@ local.properties
 build/
 **/build/
 *.iml
+
+# local build artifacts and signing material
+*.keystore
+*.jks
+*.apk
